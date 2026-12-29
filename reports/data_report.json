@@ -1,0 +1,54 @@
+{
+  "row_counts": {
+    "courses.csv": 22,
+    "assessments.csv": 206,
+    "studentInfo.csv": 32593,
+    "studentRegistration.csv": 32593,
+    "studentAssessment.csv": 173912
+  },
+  "issues": [
+    {
+      "file": "studentAssessment.csv",
+      "issue": "missing score (row dropped)",
+      "rows": 173
+    },
+    {
+      "file": "assessments.csv",
+      "issue": "missing due date (mostly final exams; ignored)",
+      "rows": 11
+    },
+    {
+      "file": "population",
+      "issue": "withdrew before cutoff (excluded, no future to predict)",
+      "rows": 6511
+    },
+    {
+      "file": "splits",
+      "issue": "records removed because the student is also in the test presentation",
+      "rows": 1158
+    }
+  ],
+  "records": 24924,
+  "assessment_items": 58389,
+  "files_used": [
+    "courses.csv",
+    "assessments.csv",
+    "studentInfo.csv",
+    "studentRegistration.csv",
+    "studentAssessment.csv"
+  ],
+  "source": "Open University Learning Analytics Dataset (OULAD), CC BY 4.0 - Kuzilek et al. (2017)",
+  "split_sizes": {
+    "train": 13777,
+    "test": 8705,
+    "val": 2442
+  },
+  "at_risk_rate_by_split": {
+    "test": 0.373,
+    "train": 0.426,
+    "val": 0.436
+  },
+  "records_with_future_score": 19812,
+  "cutoff_weeks": 10,
+  "test_presentation": "2014J"
+}
