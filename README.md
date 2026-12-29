@@ -104,6 +104,29 @@ Licence CC BY 4.0. Kuzilek, J., Hlosta, M., & Zdrahal, Z. (2017). *Open Universi
 **Instructor**: class overview (readiness by subject, readiness vs chance of passing, heatmap, CSV
 export), review queue with notes, model analytics, about. Students who turn sharing off appear only in totals.
 
+## 4b. Online version (Vercel + Supabase)
+
+The same code runs in two places. With no `DATABASE_URL` it uses the SQLite file on
+your laptop. With `DATABASE_URL` set it uses PostgreSQL (Supabase).
+
+1. **Supabase**: create a project (region: Mumbai), then Connect > Transaction pooler and copy the URI.
+2. **Vercel**: Add New > Project, import this repository. Vercel finds the `Dockerfile` by itself.
+3. Add these Environment Variables in Vercel, then Deploy:
+
+| Name | Value |
+|---|---|
+| `DATABASE_URL` | the Supabase URI, with your database password in it |
+| `INSTRUCTOR_PASSWORD` | a password you choose for the `instructor` account |
+| `GROQ_API_KEY` | your free Groq key (quiz, notes, Ask AI) |
+| `AI_DAILY_LIMIT` | optional: AI requests per student per day (default 25) |
+
+The first start creates the tables and the demo students. Never put these values in the repository.
+
+Limits online: 4 MB per uploaded file, only the text of a lecture is kept (not the original file),
+the page reconnects about every 5 minutes, and the first visit after a quiet time is slower.
+
+Tests on PostgreSQL (this **wipes** that database): `TEST_DATABASE_URL=postgresql://... pytest -q`
+
 ## 5. How it works
 
 **Neural networks (trained on OULAD, PyTorch)**

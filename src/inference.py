@@ -5,6 +5,8 @@ student's weekly records. No retraining happens here.
 Uncertainty: we use Monte-Carlo dropout - the model is run many times with dropout
 switched ON, and the spread (standard deviation) of the answers shows how sure it is.
 """
+import threading
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -37,6 +39,7 @@ class NeuroLearnModels:
         missing = [f for f in files if not (models_dir / f).exists()]
         if missing:
             raise ModelsNotTrained(f"Missing {missing}. Run: python -m scripts.train_models")
+        self.lock = threading.RLock()  # dropout is switched on and off, so one prediction at a time
         self.models = {}
         for name, file in [("mlp", "mlp.pt"), ("lstm", "lstm.pt"), ("autoencoder", "autoencoder.pt")]:
             ck = torch.load(models_dir / file, weights_only=False)
@@ -61,7 +64,11 @@ class NeuroLearnModels:
         model.eval()
         return outs
 
-    def predict(self, weekly, static, n_samples=config.MC_DROPOUT_SAMPLES):
+    def predict(self, *args, **kwargs):
+        with self.lock:
+            return self._predict(*args, **kwargs)
+
+    def _predict(self, weekly, static, n_samples=config.MC_DROPOUT_SAMPLES):
         """
         weekly : array (CUTOFF_WEEKS, n_weekly_features) or DataFrame with WEEKLY_FEATURES
         static : dict with STATIC_FEATURES
@@ -113,6 +120,10 @@ class NeuroLearnModels:
             return torch.sigmoid(self.models["mlp"](x)).numpy()
 
     def explain(self, features):
+        with self.lock:
+            return self._explain(features)
+
+    def _explain(self, features):
         """
         Which inputs push THIS student's risk up or down?
         Occlusion method: replace one feature at a time with the typical (training-average)
@@ -131,6 +142,10 @@ class NeuroLearnModels:
         return sorted(out, key=lambda d: -abs(d["effect"]))
 
     def predict_many(self, weekly_batch, static_df):
+        with self.lock:
+            return self._predict_many(weekly_batch, static_df)
+
+    def _predict_many(self, weekly_batch, static_df):
         """Fast batch prediction (no uncertainty), used by the instructor view."""
         tab = tabular_from_weekly(weekly_batch, static_df)
         x = torch.tensor(self.tab_pp.transform(tab))
