@@ -14,6 +14,8 @@ REPORTS_DIR = ROOT / "reports"
 FIGURES_DIR = REPORTS_DIR / "figures"
 # SQLite database for the app. NEUROLEARN_DB can point to another file (e.g. a copy for testing).
 DB_PATH = Path(os.environ.get("NEUROLEARN_DB") or ROOT / "data" / "neurolearn.db")
+# Demo students (no real people) used to fill an empty online database
+DEMO_SEED_PATH = ROOT / "data" / "demo_seed.db"
 
 # ---------- Reproducibility ----------
 SEED = 42
@@ -94,6 +96,8 @@ def uploads_dir():
     return Path(DB_PATH).parent / "uploads"
 
 
+# Online, one AI key is shared by everyone, so each student gets a daily number of AI requests
+AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "25"))
 UPLOAD_TYPES = ["pdf", "pptx", "docx", "png", "jpg", "jpeg"]
 # Free-limit friendly sizes: one request must stay well under Groq's 8,000 tokens a minute
 AI_CHUNK_CHARS = 12000       # lecture text per notes request (about 3,000 tokens)

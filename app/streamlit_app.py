@@ -5,8 +5,10 @@ Run from the project folder:
     python -m streamlit run app/streamlit_app.py
 """
 import json
+import os
 import random
 import re
+import secrets
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -33,6 +35,8 @@ from src.report import CSS as REPORT_CSS, html_report  # noqa: E402
 
 st.set_page_config(page_title="NeuroLearn AI", page_icon="🧠", layout="wide", initial_sidebar_state="expanded")
 K = config.CUTOFF_WEEKS
+FILES_NOTE = (" The original files are not kept online, only their text." if db.online()
+              else " The files stay on this computer.")
 PCFG = {"displayModeBar": False}
 
 
@@ -41,8 +45,37 @@ PCFG = {"displayModeBar": False}
 def upgrade_db(path, schema):
     """Add any new tables/columns to the existing database (never resets or deletes data).
     Runs once per path and schema version, so a running app picks up new columns after an update."""
-    db.init_db(path)
+    db.init_db(None if db.online() else path)
+    if db.online():
+        db.seed_online_demo()
+        # the demo password is public, so online the instructor account needs its own (or stays locked)
+        with db.connect() as con:
+            r = con.execute("SELECT id FROM users WHERE username = 'instructor' AND is_demo = 1").fetchone()
+            if r:
+                db.set_password(con, r[0], os.environ.get("INSTRUCTOR_PASSWORD", "").strip() or secrets.token_urlsafe(24))
     return True
+
+
+COOKIE = "nl_session"
+
+
+def sign_in(user_id):
+    """Remember the visitor in a cookie too: online, the server may drop a connection at any time."""
+    st.session_state.uid = int(user_id)
+    with db.connect() as con:
+        st.session_state.token = db.start_session(con, int(user_id))
+    st.session_state.pop("signed_out", None)
+
+
+def restore_sign_in():
+    if "uid" in st.session_state or st.session_state.get("signed_out"):
+        return
+    token = st.context.cookies.get(COOKIE)
+    if token:
+        with db.connect() as con:
+            user_id = db.session_user(con, token)
+        if user_id is not None:
+            st.session_state.uid, st.session_state.token = user_id, token
 
 
 @st.cache_resource
@@ -154,6 +187,8 @@ def note():
 
 # ===================================================================== sign-in
 def login_page():
+    if st.session_state.get("signed_out"):
+        ui.browser_cookie(COOKIE, "", 0)
     st.markdown("<div class='g-login'><div class='g-brand' style='justify-content:center'><div class='logo'>🧠</div></div>"
                 "<h1 style='font-size:2.6rem;font-weight:800;letter-spacing:-.04em;margin:10px 0 0'>NeuroLearn AI</h1>"
                 "<p class='g-muted' style='font-size:1.05rem'>Know what you've covered. See where you're heading.</p></div>",
@@ -171,10 +206,14 @@ def login_page():
                     with db.connect() as con:
                         user = db.authenticate(con, u, p)
                     if user:
-                        st.session_state.uid = user["id"]
+                        sign_in(user["id"])
                         st.rerun()
                     st.error("Wrong username or password.")
-            st.caption("Demo: **student01** … **student12** or **instructor** · password **demo123**")
+            if db.online():
+                st.caption("Demo: **student01** … **student12** · password **demo123**. Demo accounts are shared by "
+                           "everyone; create your own account for your own data.")
+            else:
+                st.caption("Demo: **student01** … **student12** or **instructor** · password **demo123**")
         with t2:
             with st.form("register"):
                 name = st.text_input("Full name")
@@ -189,12 +228,12 @@ def login_page():
                         with db.connect() as con:
                             new = db.create_user(con, u, name, "student", p)
                             db.save_profile(con, new, prog, sem, ch, 3)
-                        st.session_state.uid = new
+                        sign_in(new)
                         st.session_state.onboarding = True
                         st.rerun()
                     except ValueError as err:
                         st.error(str(err))
-            st.caption("Passwords are stored only as salted hashes on this computer.")
+            st.caption("Passwords are stored only as salted hashes.")
     ui.glass_fx()
 
 
@@ -210,8 +249,11 @@ def sidebar(user):
                 db.set_theme(con, user["id"], want)
             st.rerun()
         if st.button("Sign out", width="stretch"):
-            for k in ["uid", "theme", "sid", "onboarding", "gen_for"]:
-                st.session_state.pop(k, None)
+            with db.connect() as con:
+                db.end_session(con, st.session_state.get("token"))
+            for k in list(st.session_state):          # nothing of this student stays for the next one
+                del st.session_state[k]
+            st.session_state.signed_out = True
             st.rerun()
         ui.glass_fx()
 
@@ -486,9 +528,22 @@ def subject_settings(sid):
 
 # ===================================================================== workspace: lectures, notes, ask AI
 @st.cache_data(ttl=60, show_spinner=False)
-def ai_providers():
-    """Free AI providers that can be used now (checked at most once a minute)."""
+def _ai_providers():
     return qg.providers()
+
+
+def ai_limit_reached():
+    """Online, the AI key is shared, so every student has a daily limit."""
+    if not db.online():
+        return False
+    with db.connect() as con:
+        used = db.ai_usage_today(con, uid())
+    return len(used) > 0 and int(used["requests"].sum()) >= config.AI_DAILY_LIMIT
+
+
+def ai_providers():
+    """Free AI providers this student can use now (providers are checked at most once a minute)."""
+    return [] if ai_limit_reached() else _ai_providers()
 
 
 def ai_allowed(sub):
@@ -508,6 +563,8 @@ def ai_status_line(sub):
     with db.connect() as con:
         used = db.ai_usage_today(con, uid())
     n = int(used["requests"].sum()) if len(used) else 0
+    if ai_limit_reached():
+        return f"AI: you have used today's {config.AI_DAILY_LIMIT} AI requests. Everything still works without AI."
     if not plist:
         return "AI: not set up, so everything works without AI (add a free key to get AI notes and answers)."
     if not sub.get("ai_lectures", 1):
@@ -641,7 +698,7 @@ def lecture_menu(sub, row):
         if st.button("Find topics again", key=f"lec_topics_{lid}", disabled=not (row["text"] or "").strip()):
             find_topics(sub, lid)
             st.rerun()
-        st.caption(f"File: {row['file_name'] or '-'} (kept on this computer)")
+        st.caption(f"File: {row['file_name'] or '-'} " + (" · only its text is kept online" if db.online() else " (kept on this computer)"))
         sure = st.checkbox("Delete this lecture and its notes", key=f"lec_del_ok_{lid}")
         if st.button("Delete lecture", key=f"lec_del_{lid}", disabled=not sure):
             with db.connect() as con:
@@ -659,17 +716,18 @@ def lectures_tab(sid, c):
     a, b = st.columns([1.6, 3], vertical_alignment="center")
     allow = a.toggle("Allow AI to read my lectures", value=bool(sub.get("ai_lectures", 1)), key=f"ai_ok_{sid}",
                      help="Lecture text is sent to the chosen free AI provider (Groq / OpenRouter, or Ollama on this "
-                          "computer) to find topics, write notes and answer questions. The files stay on this computer.")
+                          "computer) to find topics, write notes and answer questions." + FILES_NOTE)
     if allow != bool(sub.get("ai_lectures", 1)):
         with db.connect() as con:
             db.update_subject(con, sid, uid(), ai_lectures=int(allow))
         st.rerun()
-    b.caption("Lecture text is sent to the AI provider only when this is on; the files stay on this computer. "
+    b.caption("Lecture text is sent to the AI provider only when this is on." + FILES_NOTE + " "
               + ai_status_line(sub))
 
     with st.expander("📤 Upload lectures", expanded=L.empty):
         st.caption("PDF, PowerPoint (PPTX), Word (DOCX) or photos (PNG/JPG). Choose several files at once; they are "
-                   "numbered from their names (e.g. 'Lecture 3.pdf') and you can edit everything later.")
+                   "numbered from their names (e.g. 'Lecture 3.pdf') and you can edit everything later."
+                   + (" Online, each file can be up to 4 MB; compress larger ones first." if db.online() else ""))
         n = st.session_state.get(f"up_n_{sid}", 0)
         files = st.file_uploader("Lecture files", type=config.UPLOAD_TYPES, accept_multiple_files=True,
                                  key=f"up_{sid}_{n}", label_visibility="collapsed")
@@ -2156,7 +2214,7 @@ def generate_for(subject_name, topic_names, tid, tname, n=NQ, plist=None):
 
 def fill_questions(sid):
     """Create questions for every topic of a subject that has fewer than NQ, with a progress bar."""
-    plist = qg.providers()
+    plist = ai_providers()
     if not plist:
         ui.callout("<b>Questions were not created automatically.</b> " + ui.e(qg.SETUP_HINT), "info")
         return
@@ -2765,7 +2823,7 @@ def main():
         st.session_state.theme = "light"
     try:
         load_models()
-        ready = config.DB_PATH.exists()
+        ready = db.online() or config.DB_PATH.exists()
     except ModelsNotTrained:
         ready = False
     if ready:
@@ -2777,6 +2835,7 @@ def main():
         ui.hero("NeuroLearn AI is not set up yet", "Run the pipeline once, then refresh this page.", "SETUP")
         st.code("python -m scripts.run_all          # real OULAD data in data/raw/\npython -m scripts.run_all --sample # synthetic test data")
         return
+    restore_sign_in()
     if "uid" not in st.session_state:
         login_page()
         return
@@ -2790,6 +2849,8 @@ def main():
         st.session_state.theme, st.session_state.theme_loaded = prof.get("theme", "light"), user["id"]
         st.rerun()
     sidebar(user)
+    if st.session_state.get("token") and st.context.cookies.get(COOKIE) != st.session_state.token:
+        ui.browser_cookie(COOKIE, st.session_state.token, db.SESSION_DAYS)
     P = st.Page
     if user["role"] == "instructor":
         pages = {"Instructor": [P(page_class, title="Class overview", icon=":material/groups:", default=True),

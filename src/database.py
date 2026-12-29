@@ -1,5 +1,8 @@
 """
-Local SQLite storage (requirement FR-06). Uses only Python's built-in sqlite3 - no server.
+Storage (requirement FR-06).
+  * On a laptop: a local SQLite file, using only Python's built-in sqlite3 - no server.
+  * Online: PostgreSQL (Supabase) when the environment variable DATABASE_URL is set (see src/pg.py).
+The SQL below is shared by both.
 
 Tables
   users                local accounts (salted PBKDF2 password hashes, never plain text)
@@ -18,14 +21,16 @@ Tables
 import hashlib
 import json
 import os
+import re
+import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
 
-from src import config
+from src import config, pg
 
 CATEGORIES = ["Quiz", "Assignment", "Lab", "Mid-term", "Project", "Presentation", "Activity", "Final exam"]
 # How each category maps onto the two OULAD assessment families the models learned from.
@@ -119,6 +124,8 @@ CREATE TABLE IF NOT EXISTS exams (
 CREATE TABLE IF NOT EXISTS exam_checklist (
     id INTEGER PRIMARY KEY AUTOINCREMENT, exam_id INTEGER REFERENCES exams(id), text TEXT NOT NULL,
     auto_key TEXT, done INTEGER NOT NULL DEFAULT 0, position INTEGER, UNIQUE (exam_id, auto_key));
+CREATE TABLE IF NOT EXISTS login_sessions (
+    token_hash TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_lectures_subject ON lectures(subject_id);
 CREATE INDEX IF NOT EXISTS idx_topic_questions_topic ON topic_questions(topic_id);
 CREATE INDEX IF NOT EXISTS idx_topic_attempts_topic ON topic_quiz_attempts(user_id, topic_id);
@@ -133,8 +140,20 @@ def today():
     return date.today().isoformat()
 
 
+ID_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(\s*id INTEGER PRIMARY KEY", SCHEMA))
+
+
+def online():
+    """True when the app uses the online PostgreSQL database instead of the local SQLite file."""
+    return bool(pg.url())
+
+
 @contextmanager
 def connect(path=None):
+    if path is None and online():
+        with pg.pool().connection() as raw:       # commits at the end, rolls back on an error
+            yield pg.PgConnection(raw, ID_TABLES)
+        return
     con = sqlite3.connect(path or config.DB_PATH)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
@@ -164,6 +183,12 @@ def _ensure_column(con, table, column, sql_type):
 
 def init_db(path=None, reset=False):
     """Create missing tables and columns. Existing data is kept (unless reset=True, used only for demos)."""
+    if path is None and online():
+        if reset:
+            raise ValueError("The online database is never reset by the app.")
+        with connect() as con:
+            pg.init(con, SCHEMA, NEW_COLUMNS)
+        return
     p = path or config.DB_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
     if reset and p.exists():
@@ -174,7 +199,23 @@ def init_db(path=None, reset=False):
             _ensure_column(con, table, column, sql_type)
 
 
+def seed_online_demo():
+    """First start of the online version: fill the empty database with the demo students."""
+    if not online() or not config.DEMO_SEED_PATH.exists():
+        return False
+    with connect() as con:
+        con._raw.execute("SELECT pg_advisory_xact_lock(736202)")
+        if con.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            return False
+        pg.copy_from_sqlite(con, config.DEMO_SEED_PATH, SCHEMA)
+    return True
+
+
 def _df(con, sql, params=()):
+    if isinstance(con, pg.PgConnection):
+        cur = con.execute(sql, params)
+        return pd.DataFrame.from_records([tuple(r) for r in cur.fetchall()], columns=[d.name for d in cur.description],
+                                         coerce_float=True)
     return pd.read_sql_query(sql, con, params=params)
 
 
@@ -201,6 +242,40 @@ def create_user(con, username, display_name, role, password, share=1, is_demo=0)
 def authenticate(con, username, password):
     r = con.execute("SELECT * FROM users WHERE username = ?", (username.strip().lower(),)).fetchone()
     return dict(r) if r and _hash(password, r["salt"]) == r["password_hash"] else None
+
+
+SESSION_DAYS = 14
+
+
+def set_password(con, user_id, password):
+    salt = os.urandom(16).hex()
+    con.execute("UPDATE users SET password_hash = ?, salt = ? WHERE id = ?", (_hash(password, salt), salt, user_id))
+
+
+def _token_hash(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def start_session(con, user_id):
+    """'Stay signed in' token for the browser cookie. Only its hash is stored."""
+    token = secrets.token_urlsafe(32)
+    con.execute("DELETE FROM login_sessions WHERE expires_at < ?", (now(),))
+    con.execute("INSERT INTO login_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                (_token_hash(token), user_id, (datetime.now() + timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")))
+    return token
+
+
+def session_user(con, token):
+    if not token:
+        return None
+    r = con.execute("SELECT user_id FROM login_sessions WHERE token_hash = ? AND expires_at > ?",
+                    (_token_hash(token), now())).fetchone()
+    return r[0] if r else None
+
+
+def end_session(con, token):
+    if token:
+        con.execute("DELETE FROM login_sessions WHERE token_hash = ?", (_token_hash(token),))
 
 
 def get_user(con, user_id):
@@ -395,7 +470,8 @@ def get_assessments(con, user_id, subject_id=None):
     df["used_pct"] = df["mark_pct"].fillna(df["expected_pct"].where(df["status"] != "Upcoming"))
     df["is_estimate"] = df["mark_pct"].isna() & df["used_pct"].notna()
     links = _df(con, "SELECT at.assessment_id, at.topic_id, t.name FROM assessment_topics at "
-                     "JOIN topics t ON t.id = at.topic_id")
+                     "JOIN topics t ON t.id = at.topic_id JOIN assessments a ON a.id = at.assessment_id "
+                     "WHERE a.user_id = ?", (user_id,))
     df["topic_ids"] = df["id"].map(links.groupby("assessment_id")["topic_id"].apply(list)).apply(
         lambda v: v if isinstance(v, list) else [])
     df["topics"] = df["id"].map(links.groupby("assessment_id")["name"].apply(", ".join)).astype(object).fillna("")

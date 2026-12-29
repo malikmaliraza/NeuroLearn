@@ -1,0 +1,20 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.vscode/
+
+# secrets - never upload
+.env
+.streamlit/secrets.toml
+
+# personal data - never upload
+data/*.db
+!data/demo_seed.db
+data/uploads/
+
+# large files that the pipeline re-creates
+data/raw/
+data/processed/

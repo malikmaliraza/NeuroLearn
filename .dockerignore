@@ -1,0 +1,10 @@
+*
+!.streamlit
+!app
+!src
+!models
+!reports
+!data/demo_seed.db
+!requirements-online.txt
+**/__pycache__
+.env

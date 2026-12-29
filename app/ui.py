@@ -64,12 +64,37 @@ STREAMLIT_THEME = {
 
 
 def apply_streamlit_theme():
-    """Switch Streamlit's own widget theme (inputs, tables, editors) to match light/dark.
-    This is a server-wide option: fine for a local, single-user app."""
-    from streamlit import config as _cfg
-    for k, v in STREAMLIT_THEME[theme()].items():
-        if _cfg.get_option(f"theme.{k}") != v:
-            _cfg.set_option(f"theme.{k}", v)
+    """Give Streamlit's own widgets (inputs, tables, editors) the light/dark theme of THIS visitor.
+    Streamlit's theme option is shared by the whole server, so with several users online one person's
+    dark mode would reach everybody. Instead, the theme is put into the message each session gets."""
+    from streamlit.runtime.app_session import AppSession
+    if getattr(AppSession, "_nl_theme", False):
+        return
+    original = AppSession._create_new_session_message
+
+    def with_theme(self, *args, **kwargs):
+        msg = original(self, *args, **kwargs)
+        try:
+            name = self._session_state["theme"]
+        except KeyError:
+            name = "light"
+        t, ct = STREAMLIT_THEME.get(name, STREAMLIT_THEME["light"]), msg.new_session.custom_theme
+        ct.base = ct.BaseTheme.DARK if t["base"] == "dark" else ct.BaseTheme.LIGHT
+        ct.primary_color, ct.background_color = t["primaryColor"], t["backgroundColor"]
+        ct.secondary_background_color, ct.text_color = t["secondaryBackgroundColor"], t["textColor"]
+        return msg
+
+    AppSession._create_new_session_message = with_theme
+    AppSession._nl_theme = True
+
+
+def browser_cookie(name, value, days):
+    """Set a cookie in the visitor's browser (days=0 removes it)."""
+    import json
+    import streamlit.components.v1 as components
+    components.html("<script>const p = window.parent; p.document.cookie = "
+                    f"{json.dumps(name)} + '=' + {json.dumps(value)} + '; path=/; SameSite=Lax; max-age={int(days * 86400)}'"
+                    " + (p.location.protocol === 'https:' ? '; Secure' : '');</script>", height=0)
 
 
 def setup_plotly():
